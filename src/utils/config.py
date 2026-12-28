@@ -154,6 +154,7 @@ class TrainingConfig:
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     loss: LossConfig = field(default_factory=LossConfig)
     early_stopping: EarlyStoppingConfig = field(default_factory=EarlyStoppingConfig)
+    use_weighted_sampler: bool = True
     mixed_precision: bool = True
     gradient_clip_norm: float = 1.0
     augmentation: AugmentationConfig = field(default_factory=AugmentationConfig)
@@ -278,7 +279,10 @@ def _build_config_from_dict(data: dict) -> Config:
     if 'training' in data:
         tr = data['training']
         train_cfg = TrainingConfig()
-        for simple_key in ['epochs', 'batch_size', 'num_workers', 'mixed_precision', 'gradient_clip_norm']:
+        for simple_key in [
+            'epochs', 'batch_size', 'num_workers', 'use_weighted_sampler',
+            'mixed_precision', 'gradient_clip_norm'
+        ]:
             if simple_key in tr:
                 setattr(train_cfg, simple_key, tr[simple_key])
         if 'optimizer' in tr:
@@ -324,10 +328,36 @@ def load_config(config_path: Optional[str] = None) -> Config:
     if not config_path.exists():
         raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
+    config_dir = config_path.parent.resolve()
+
     with open(config_path, 'r', encoding='utf-8') as f:
         raw = yaml.safe_load(f)
 
-    return _build_config_from_dict(raw)
+    cfg = _build_config_from_dict(raw)
+
+    def _resolve_relative_path(path_value: str) -> str:
+        path = Path(path_value)
+        if path.is_absolute():
+            return str(path)
+        return str((config_dir / path).resolve())
+
+    cfg.dataset.root_dir = _resolve_relative_path(cfg.dataset.root_dir)
+
+    for attr in [
+        "checkpoints_dir",
+        "figures_dir",
+        "predictions_dir",
+        "explanations_dir",
+        "metrics_dir",
+        "dataset_report",
+        "training_log",
+        "splits_dir",
+    ]:
+        setattr(cfg.output, attr, _resolve_relative_path(getattr(cfg.output, attr)))
+
+    cfg.cwt.output_dir = _resolve_relative_path(cfg.cwt.output_dir)
+
+    return cfg
 
 
 def get_project_root() -> Path:
@@ -341,4 +371,6 @@ def get_device(cfg: Config) -> str:
     import torch
     if cfg.device.use_cuda and torch.cuda.is_available():
         return "cuda"
+    if cfg.device.use_cuda and not cfg.device.fallback_to_cpu:
+        raise RuntimeError("CUDA was requested but is not available, and fallback_to_cpu is disabled.")
     return "cpu"

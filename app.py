@@ -157,6 +157,80 @@ def render_sidebar():
 def display_disclaimer():
     st.markdown(f'<div class="disclaimer-box">{cfg.streamlit.disclaimer}</div>', unsafe_allow_html=True)
 
+def get_groq_api_key():
+    api_key = os.environ.get("GROQ_API_KEY")
+    if api_key:
+        return api_key
+
+    try:
+        return st.secrets.get("GROQ_API_KEY") or st.secrets.get("groq_api_key")
+    except Exception:
+        return None
+
+def build_disease_guidance_prompt(results):
+    probabilities = "\n".join(
+        f"- {name}: {prob:.1%}"
+        for name, prob in sorted(results["probabilities"].items(), key=lambda item: item[1], reverse=True)
+    )
+    return f"""
+The CardioVision ECG model predicted: {results["predicted_class_name"]}
+Confidence: {results["confidence"]:.1%}
+
+Class probabilities:
+{probabilities}
+
+Explain this predicted cardiovascular finding for a patient-facing Streamlit app.
+Include:
+1. What this finding may mean in simple language
+2. Common symptoms or warning signs
+3. Sensible next steps
+4. When urgent medical care is needed
+5. A short reminder that this AI result is not a diagnosis
+
+Keep it concise, practical, and medically cautious.
+"""
+
+def stream_groq_disease_guidance(results):
+    api_key = get_groq_api_key()
+    if not api_key:
+        yield (
+            "Groq API key is not configured. Add `GROQ_API_KEY` to `.streamlit/secrets.toml` "
+            "or set it as an environment variable before starting Streamlit."
+        )
+        return
+
+    try:
+        from groq import Groq
+    except ImportError:
+        yield "Groq SDK is not installed. Run `.\.venv\Scripts\python.exe -m pip install groq` and restart Streamlit."
+        return
+
+    try:
+        client = Groq(api_key=api_key)
+        completion = client.chat.completions.create(
+            model="llama-3.1-8b-instant",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You explain ECG model predictions in clear, cautious language. "
+                        "You do not diagnose. You recommend professional medical review."
+                    ),
+                },
+                {"role": "user", "content": build_disease_guidance_prompt(results)},
+            ],
+            temperature=0.4,
+            max_completion_tokens=900,
+            top_p=1,
+            stream=True,
+            stop=None,
+        )
+
+        for chunk in completion:
+            yield chunk.choices[0].delta.content or ""
+    except Exception as e:
+        yield f"Unable to fetch Groq disease guidance: {e}"
+
 # ==============================================================================
 # Pages
 # ==============================================================================
@@ -197,18 +271,34 @@ def page_analysis():
     display_disclaimer()
     
     st.markdown("### Upload ECG Record")
-    st.info("Please upload both `.dat` and `.hea` files for a single ECG record.")
+    st.info("Upload either a WFDB `.dat` + `.hea` pair, or a pre-generated CWT/scalogram image (`.png`, `.jpg`, `.jpeg`).")
     
-    uploaded_files = st.file_uploader("Upload WFDB files", type=['dat', 'hea'], accept_multiple_files=True)
+    uploaded_files = st.file_uploader(
+        "Upload ECG files or scalogram image",
+        type=['dat', 'hea', 'png', 'jpg', 'jpeg'],
+        accept_multiple_files=True
+    )
     
     if uploaded_files:
-        dat_file = next((f for f in uploaded_files if f.name.endswith('.dat')), None)
-        hea_file = next((f for f in uploaded_files if f.name.endswith('.hea')), None)
+        image_file = next(
+            (f for f in uploaded_files if f.name.lower().endswith(('.png', '.jpg', '.jpeg'))),
+            None
+        )
+        dat_file = next((f for f in uploaded_files if f.name.lower().endswith('.dat')), None)
+        hea_file = next((f for f in uploaded_files if f.name.lower().endswith('.hea')), None)
         
-        if dat_file and hea_file:
-            with st.spinner("Processing ECG..."):
-                # Save to temp dir for WFDB to read
-                with tempfile.TemporaryDirectory() as tmpdirname:
+        with st.spinner("Processing ECG..."):
+            with tempfile.TemporaryDirectory() as tmpdirname:
+                if image_file:
+                    image_path = Path(tmpdirname) / image_file.name
+                    with open(image_path, "wb") as f:
+                        f.write(image_file.getbuffer())
+
+                    results = predictor.predict_from_image(
+                        str(image_path),
+                        generate_explanation=st.session_state.show_heatmap
+                    )
+                elif dat_file and hea_file:
                     # Strip extensions to match WFDB requirements
                     record_name = dat_file.name[:-4]
                     
@@ -223,14 +313,17 @@ def page_analysis():
                     # Run Inference
                     record_path = str(Path(tmpdirname) / record_name)
                     results = predictor.predict_from_file(record_path, generate_explanation=st.session_state.show_heatmap)
+                else:
+                    results = {
+                        "status": "error",
+                        "message": "Please upload either one image file, or BOTH the .dat and .hea files."
+                    }
                     
-            if results["status"] == "success":
-                st.success("Analysis complete!")
-                render_analysis_results(results)
-            else:
-                st.error(f"Error during analysis: {results['message']}")
+        if results["status"] == "success":
+            st.success("Analysis complete!")
+            render_analysis_results(results)
         else:
-            st.warning("Please upload BOTH the .dat and .hea files.")
+            st.error(f"Error during analysis: {results['message']}")
 
 def render_analysis_results(results):
     st.markdown("---")
@@ -272,6 +365,13 @@ def render_analysis_results(results):
         """, unsafe_allow_html=True)
 
     st.markdown("---")
+
+    st.markdown("### AI disease details and next steps")
+    st.caption("Generated from the model prediction using Groq. This is educational guidance, not a diagnosis.")
+    with st.container(border=True):
+        st.write_stream(stream_groq_disease_guidance(results))
+
+    st.markdown("---")
     
     # 2. Explainability
     if "gradcam_overlay" in results:
@@ -292,6 +392,13 @@ def render_analysis_results(results):
             st.pyplot(fig_overlay)
             
         st.markdown("---")
+
+    if "raw_signal" not in results:
+        st.markdown("### Uploaded Scalogram")
+        scalo_hwc = results["scalogram_chw"].transpose(1, 2, 0)
+        fig_scalo = plot_scalogram(scalo_hwc, title="")
+        st.pyplot(fig_scalo)
+        return
 
     # 3. Preprocessing Visualization
     st.markdown("### 📈 Signal Processing Pipeline")
@@ -354,7 +461,9 @@ def page_performance():
         st.markdown("### Per-Class Metrics")
         if "per_class" in metrics:
             df_metrics = pd.DataFrame(metrics["per_class"]).T
-            df_metrics = df_metrics.applymap(lambda x: f"{x:.2%}")
+            df_metrics = df_metrics.map(
+                lambda x: f"{x:.2%}" if isinstance(x, (int, float)) else x
+            )
             st.dataframe(df_metrics, use_container_width=True)
             
     else:

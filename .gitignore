@@ -16,9 +16,25 @@ venv.bak/
 .vscode/
 .idea/
 
+# Local Streamlit secrets
+.streamlit/secrets.toml
+
+# Archives
+*.zip
+
 # Datasets and outputs
 ptb-xl-a-large-publicly-available-electrocardiography-dataset-*/
+data/
+dataset/
 outputs/
+models/checkpoints/*.pth
+!src/data/
+!src/data/*.py
+
+# Frontend build artifacts
+frontend/.next/
+frontend/node_modules/
+frontend/out/
 
 # Logs
 *.log
